@@ -1,0 +1,6 @@
+{
+  "name": "Lumen Mirror",
+  "description": "Real-time webcam face recognition mirror that identifies enrolled team members by name, flags unknown visitors, and detects live facial emotions.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
