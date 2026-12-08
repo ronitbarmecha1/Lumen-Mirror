@@ -1,35 +1,44 @@
 import type {
+  AttendanceRecord,
+  ClassPeriod,
   MirrorSettings,
-  SightingLogEntry,
-  TeamMember,
+  StudentProfile,
+  VisitorAlertEntry,
 } from '../types/mirror';
-import { EMOTION_META, formatTimeShort } from './greetings';
+import {
+  EMOTION_META,
+  formatTimeShort,
+  makeAttendanceKey,
+} from './greetings';
 
-const ROSTER_STORAGE_KEY = 'lumen_mirror_roster_v1';
-const SETTINGS_STORAGE_KEY = 'lumen_mirror_settings_v1';
-const LOG_STORAGE_KEY = 'lumen_mirror_sightings_v1';
+const STUDENTS_STORAGE_KEY = 'lumen_school_students_v2';
+const SETTINGS_STORAGE_KEY = 'lumen_school_settings_v2';
+const ATTENDANCE_STORAGE_KEY = 'lumen_school_attendance_v2';
+const VISITORS_STORAGE_KEY = 'lumen_school_visitors_v2';
 
 export const DEFAULT_SETTINGS: MirrorSettings = {
   matchThreshold: 0.52,
   inputSize: 416,
   scoreThreshold: 0.45,
   emotionSmoothing: 0.45,
+  autoCheckInFrames: 2,
+  attendanceMode: 'on-time',
   showFrame: true,
   showLandmarks: true,
   showEmotions: true,
   isMirrored: true,
   voiceAnnounce: false,
-  announceCooldownSec: 18,
+  announceCooldownSec: 20,
 };
 
-export function loadStoredRoster(): TeamMember[] | null {
+export function loadStoredStudents(): StudentProfile[] | null {
   try {
-    const raw = localStorage.getItem(ROSTER_STORAGE_KEY);
+    const raw = localStorage.getItem(STUDENTS_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
     return parsed.filter(
-      (item): item is TeamMember =>
+      (item): item is StudentProfile =>
         typeof item === 'object' &&
         item !== null &&
         typeof item.id === 'string' &&
@@ -42,17 +51,17 @@ export function loadStoredRoster(): TeamMember[] | null {
   }
 }
 
-export function saveStoredRoster(roster: TeamMember[]): void {
+export function saveStoredStudents(students: StudentProfile[]): void {
   try {
-    localStorage.setItem(ROSTER_STORAGE_KEY, JSON.stringify(roster));
+    localStorage.setItem(STUDENTS_STORAGE_KEY, JSON.stringify(students));
   } catch {
-    // Ignore quota errors gracefully
+    // Ignore storage quota errors
   }
 }
 
-export function clearStoredRoster(): void {
+export function clearStoredStudents(): void {
   try {
-    localStorage.removeItem(ROSTER_STORAGE_KEY);
+    localStorage.removeItem(STUDENTS_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -80,9 +89,33 @@ export function saveStoredSettings(settings: MirrorSettings): void {
   }
 }
 
-export function loadStoredSightings(): SightingLogEntry[] {
+export function loadStoredAttendance(): Record<string, AttendanceRecord> {
   try {
-    const raw = localStorage.getItem(LOG_STORAGE_KEY);
+    const raw = localStorage.getItem(ATTENDANCE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed as Record<string, AttendanceRecord>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredAttendance(
+  records: Record<string, AttendanceRecord>
+): void {
+  try {
+    localStorage.setItem(ATTENDANCE_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function loadStoredVisitors(): VisitorAlertEntry[] {
+  try {
+    const raw = localStorage.getItem(VISITORS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.slice(0, 60) : [];
@@ -91,34 +124,49 @@ export function loadStoredSightings(): SightingLogEntry[] {
   }
 }
 
-export function saveStoredSightings(entries: SightingLogEntry[]): void {
+export function saveStoredVisitors(entries: VisitorAlertEntry[]): void {
   try {
-    localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(entries.slice(0, 60)));
+    localStorage.setItem(
+      VISITORS_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, 60))
+    );
   } catch {
     // Ignore quota errors
   }
 }
 
-export function exportRosterJson(roster: TeamMember[]): void {
+export function suggestNextRollNumber(students: StudentProfile[]): string {
+  const maxNum = students.reduce((max, s) => {
+    const match = s.rollNumber.match(/(\d+)$/);
+    const n = match ? parseInt(match[1], 10) : 0;
+    return Number.isFinite(n) && n > max ? n : max;
+  }, 0);
+  return `10A-${String(maxNum + 1).padStart(2, '0')}`;
+}
+
+export function exportStudentDirectoryJson(students: StudentProfile[]): void {
   const payload = {
-    app: 'Lumen Mirror',
+    app: 'Lumen Mirror School Attendance',
     exportedAt: new Date().toISOString(),
-    members: roster,
+    students,
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json',
   });
-  triggerFileDownload(blob, `lumen-mirror-roster-${dateStamp()}.json`);
+  triggerFileDownload(blob, `school-student-directory-${dateStamp()}.json`);
 }
 
-export function parseImportedRosterJson(text: string): TeamMember[] {
+export function parseImportedStudentJson(text: string): StudentProfile[] {
   const parsed = JSON.parse(text);
-  const list = Array.isArray(parsed) ? parsed : parsed?.members;
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed?.students ?? parsed?.members;
   if (!Array.isArray(list)) {
-    throw new Error('File does not contain a valid team roster array.');
+    throw new Error('FILE DOES NOT CONTAIN A VALID STUDENT DIRECTORY ARRAY.');
   }
-  const valid: TeamMember[] = [];
-  for (const item of list) {
+  const valid: StudentProfile[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
     if (
       item &&
       typeof item.name === 'string' &&
@@ -131,10 +179,24 @@ export function parseImportedRosterJson(text: string): TeamMember[] {
         id:
           typeof item.id === 'string'
             ? item.id
-            : `member-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            : `student-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+        rollNumber:
+          typeof item.rollNumber === 'string' && item.rollNumber.trim()
+            ? item.rollNumber.trim().toUpperCase()
+            : `10A-${String(i + 1).padStart(2, '0')}`,
         name: item.name.trim(),
-        role: typeof item.role === 'string' ? item.role.trim() : 'Team Member',
-        greeting: typeof item.greeting === 'string' ? item.greeting.trim() : '',
+        gradeSection:
+          typeof item.gradeSection === 'string' && item.gradeSection.trim()
+            ? item.gradeSection.trim().toUpperCase()
+            : typeof item.role === 'string' && item.role.trim()
+              ? item.role.trim().toUpperCase()
+              : 'GRADE 10 · SEC A',
+        homeroomNote:
+          typeof item.homeroomNote === 'string'
+            ? item.homeroomNote.trim()
+            : typeof item.greeting === 'string'
+              ? item.greeting.trim()
+              : '',
         avatarDataUrl:
           typeof item.avatarDataUrl === 'string' ? item.avatarDataUrl : '',
         descriptors: item.descriptors,
@@ -145,35 +207,80 @@ export function parseImportedRosterJson(text: string): TeamMember[] {
     }
   }
   if (valid.length === 0) {
-    throw new Error('No valid 128-dimensional face profiles found in JSON.');
+    throw new Error('NO VALID 128-D STUDENT FACE PROFILES FOUND IN JSON.');
   }
   return valid;
 }
 
-export function exportSightingsCsv(entries: SightingLogEntry[]): void {
+export function exportAttendanceCsv(
+  students: StudentProfile[],
+  records: Record<string, AttendanceRecord>,
+  period: ClassPeriod,
+  dateKey: string
+): void {
   const header = [
-    'Timestamp',
-    'Time',
-    'Identity',
-    'Category',
-    'Role',
-    'Dominant Emotion',
-    'Emotion Confidence (%)',
-    'L2 Match Distance',
+    'DATE',
+    'PERIOD',
+    'SUBJECT',
+    'ROOM',
+    'ROLL NO',
+    'STUDENT NAME',
+    'GRADE / SECTION',
+    'ATTENDANCE STATUS',
+    'CHECK-IN TIME',
+    'METHOD',
+    'DETECTED MOOD',
+    'MOOD CONFIDENCE (%)',
+    'L2 MATCH DISTANCE',
   ];
-  const rows = entries.map((e) => [
-    new Date(e.timestamp).toISOString(),
-    formatTimeShort(e.timestamp),
-    csvEscape(e.label),
-    e.isKnown ? 'Team Member' : 'Unknown Visitor',
-    csvEscape(e.role ?? ''),
-    EMOTION_META[e.dominantEmotion].label,
-    String(Math.round(e.emotionScore * 100)),
-    e.distance !== null ? e.distance.toFixed(3) : '',
-  ]);
+
+  const sortedStudents = [...students].sort((a, b) =>
+    a.rollNumber.localeCompare(b.rollNumber, undefined, { numeric: true })
+  );
+
+  const rows = sortedStudents.map((student) => {
+    const key = makeAttendanceKey(dateKey, period.id, student.id);
+    const rec = records[key];
+    const status = rec ? rec.status.toUpperCase() : 'ABSENT';
+    const timeStr = rec?.checkedInAt ? formatTimeShort(rec.checkedInAt) : '';
+    const method = rec
+      ? rec.method === 'face'
+        ? 'FACE SCAN'
+        : 'MANUAL TEACHER'
+      : '';
+    const mood = rec?.dominantEmotion
+      ? EMOTION_META[rec.dominantEmotion].label
+      : '';
+    const moodPct =
+      rec?.emotionScore !== null && rec?.emotionScore !== undefined
+        ? String(Math.round(rec.emotionScore * 100))
+        : '';
+    const dist =
+      rec?.distance !== null && rec?.distance !== undefined
+        ? rec.distance.toFixed(3)
+        : '';
+
+    return [
+      dateKey,
+      csvEscape(period.code),
+      csvEscape(period.title),
+      csvEscape(period.room),
+      csvEscape(student.rollNumber),
+      csvEscape(student.name.toUpperCase()),
+      csvEscape(student.gradeSection),
+      status,
+      timeStr,
+      method,
+      mood,
+      moodPct,
+      dist,
+    ];
+  });
+
   const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  triggerFileDownload(blob, `lumen-mirror-activity-${dateStamp()}.csv`);
+  const slug = period.id.replace(/[^a-z0-9-]/gi, '');
+  triggerFileDownload(blob, `attendance-${dateKey}-${slug}.csv`);
 }
 
 function csvEscape(value: string): string {

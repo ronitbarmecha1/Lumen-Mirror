@@ -9,15 +9,53 @@ export type EmotionKey =
 
 export type EmotionScores = Record<EmotionKey, number>;
 
-export interface TeamMember {
+export type AttendanceStatus = 'present' | 'late' | 'absent';
+
+export type AttendanceMode = 'on-time' | 'late';
+
+export interface ClassPeriod {
   id: string;
+  code: string;
+  title: string;
+  room: string;
+  timeLabel: string;
+}
+
+export interface StudentProfile {
+  id: string;
+  rollNumber: string;
   name: string;
-  role: string;
-  greeting: string;
+  gradeSection: string;
+  homeroomNote: string;
   avatarDataUrl: string;
   descriptors: number[][];
   enrolledAt: number;
   isSeeded?: boolean;
+}
+
+export interface AttendanceRecord {
+  key: string;
+  dateKey: string;
+  periodId: string;
+  studentId: string;
+  status: AttendanceStatus;
+  checkedInAt: number | null;
+  dominantEmotion: EmotionKey | null;
+  emotionScore: number | null;
+  distance: number | null;
+  method: 'face' | 'manual';
+  thumbnailDataUrl: string;
+}
+
+export interface VisitorAlertEntry {
+  id: string;
+  timestamp: number;
+  dateKey: string;
+  periodId: string;
+  dominantEmotion: EmotionKey;
+  emotionScore: number;
+  distance: number | null;
+  thumbnailDataUrl: string;
 }
 
 export interface Point2D {
@@ -37,10 +75,11 @@ export interface DetectedFace {
   box: BoundingBox;
   landmarks: Point2D[];
   descriptor: Float32Array;
-  memberId: string | null;
+  studentId: string | null;
+  rollNumber: string | null;
   label: string;
-  role: string | null;
-  greeting: string | null;
+  gradeSection: string | null;
+  homeroomNote: string | null;
   isKnown: boolean;
   distance: number | null;
   confidence: number;
@@ -50,28 +89,17 @@ export interface DetectedFace {
   emotions: EmotionScores;
 }
 
-export interface SightingLogEntry {
-  id: string;
-  timestamp: number;
-  label: string;
-  role: string | null;
-  isKnown: boolean;
-  memberId: string | null;
-  dominantEmotion: EmotionKey;
-  emotionScore: number;
-  distance: number | null;
-  thumbnailDataUrl: string;
-}
-
 export type MirrorSource = 'webcam' | 'samples' | 'upload';
 
-export type SidebarTab = 'inspector' | 'roster' | 'log' | 'calibration';
+export type SidebarTab = 'rollcall' | 'sheet' | 'students' | 'calibration';
 
 export interface MirrorSettings {
   matchThreshold: number;
   inputSize: 320 | 416 | 512;
   scoreThreshold: number;
   emotionSmoothing: number;
+  autoCheckInFrames: 1 | 2 | 3 | 4;
+  attendanceMode: AttendanceMode;
   showFrame: boolean;
   showLandmarks: boolean;
   showEmotions: boolean;
@@ -80,14 +108,15 @@ export interface MirrorSettings {
   announceCooldownSec: number;
 }
 
-export interface StudioSample {
+export interface SchoolSample {
   id: string;
+  rollNumber: string;
   name: string;
-  role: string;
+  gradeSection: string;
   expressionNote: string;
   imageUrl: string;
-  isTeamSeed: boolean;
-  defaultGreeting: string;
+  isStudentSeed: boolean;
+  defaultNote: string;
 }
 
 export interface PendingEnrollmentCapture {

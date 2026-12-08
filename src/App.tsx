@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { STUDIO_SAMPLES } from './data/studioSamples';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CLASS_PERIODS, SCHOOL_SAMPLES } from './data/studioSamples';
 import type {
+  AttendanceRecord,
+  AttendanceStatus,
   DetectedFace,
+  EmotionKey,
   MirrorSettings,
   MirrorSource,
   PendingEnrollmentCapture,
   SidebarTab,
-  SightingLogEntry,
-  TeamMember,
+  StudentProfile,
+  VisitorAlertEntry,
 } from './types/mirror';
 import {
   analyzeFrame,
-  buildSeededTeamMembers,
+  buildSeededStudents,
   cropFaceThumbnail,
   extractEnrollmentCaptureFromSource,
   initFaceModels,
@@ -23,17 +26,24 @@ import {
   renderMirrorOverlay,
 } from './lib/overlayRenderer';
 import {
-  clearStoredRoster,
+  clearStoredStudents,
   DEFAULT_SETTINGS,
-  loadStoredRoster,
+  loadStoredAttendance,
   loadStoredSettings,
-  loadStoredSightings,
-  saveStoredRoster,
+  loadStoredStudents,
+  loadStoredVisitors,
+  saveStoredAttendance,
   saveStoredSettings,
-  saveStoredSightings,
+  saveStoredStudents,
+  saveStoredVisitors,
+  suggestNextRollNumber,
   triggerFileDownload,
 } from './lib/storage';
-import { speakArrival } from './lib/greetings';
+import {
+  getTodayDateKey,
+  makeAttendanceKey,
+  speakSchoolArrival,
+} from './lib/greetings';
 import { TopHeader } from './components/TopHeader';
 import { MirrorStage } from './components/MirrorStage';
 import { InspectorPanel } from './components/InspectorPanel';
@@ -42,39 +52,46 @@ import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { CalibrationPanel } from './components/CalibrationPanel';
 import { EnrollModal } from './components/EnrollModal';
 
-const SIGHTING_COOLDOWN_MS = 15_000;
+const VISITOR_ALERT_COOLDOWN_MS = 18_000;
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<SidebarTab>('inspector');
+  const [activeTab, setActiveTab] = useState<SidebarTab>('rollcall');
   const [source, setSource] = useState<MirrorSource>('webcam');
+  const [activePeriodId, setActivePeriodId] = useState<string>(
+    CLASS_PERIODS[0].id
+  );
+  const [dateKey] = useState<string>(() => getTodayDateKey());
   const [activeSampleId, setActiveSampleId] = useState<string>(
-    STUDIO_SAMPLES[0].id
+    SCHOOL_SAMPLES[0].id
   );
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
   const [imageVersion, setImageVersion] = useState(0);
 
   const [modelsReady, setModelsReady] = useState(false);
   const [modelProgress, setModelProgress] = useState<ModelLoadProgress>({
-    step: 'Preparing neural vision models',
+    step: 'PREPARING ATTENDANCE VISION',
     percent: 5,
   });
   const [modelError, setModelError] = useState<string | null>(null);
-  const [backendName, setBackendName] = useState('initializing');
+  const [backendName, setBackendName] = useState('INITIALIZING');
 
   const [cameraStatus, setCameraStatus] = useState<
     'idle' | 'requesting' | 'active' | 'error'
   >('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
 
-  const [roster, setRoster] = useState<TeamMember[]>(
-    () => loadStoredRoster() ?? []
+  const [students, setStudents] = useState<StudentProfile[]>(
+    () => loadStoredStudents() ?? []
   );
   const [isSeeding, setIsSeeding] = useState(false);
   const [settings, setSettings] = useState<MirrorSettings>(() =>
     loadStoredSettings()
   );
-  const [sightings, setSightings] = useState<SightingLogEntry[]>(() =>
-    loadStoredSightings()
+  const [attendanceRecords, setAttendanceRecords] = useState<
+    Record<string, AttendanceRecord>
+  >(() => loadStoredAttendance());
+  const [visitorAlerts, setVisitorAlerts] = useState<VisitorAlertEntry[]>(() =>
+    loadStoredVisitors()
   );
 
   const [faces, setFaces] = useState<DetectedFace[]>([]);
@@ -93,19 +110,89 @@ export default function App() {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
 
-  const rosterRef = useRef(roster);
+  const studentsRef = useRef(students);
   const settingsRef = useRef(settings);
   const facesRef = useRef(faces);
+  const attendanceRef = useRef(attendanceRecords);
+  const activePeriodIdRef = useRef(activePeriodId);
   const trackMemoryRef = useRef<TrackMemory[]>([]);
-  const lastSightingMapRef = useRef<Map<string, number>>(new Map());
+  const confirmStreakRef = useRef<Map<string, number>>(new Map());
+  const lastVisitorAlertRef = useRef<number>(0);
   const lastAnnounceMapRef = useRef<Map<string, number>>(new Map());
 
-  useEffect(() => {
-    rosterRef.current = roster;
-    if (roster.length > 0) {
-      saveStoredRoster(roster);
+  const activePeriod = useMemo(
+    () =>
+      CLASS_PERIODS.find((p) => p.id === activePeriodId) ?? CLASS_PERIODS[0],
+    [activePeriodId]
+  );
+
+  const periodRecordsByStudent = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    for (const student of students) {
+      const key = makeAttendanceKey(dateKey, activePeriodId, student.id);
+      const rec = attendanceRecords[key];
+      if (rec) map.set(student.id, rec);
     }
-  }, [roster]);
+    return map;
+  }, [students, attendanceRecords, dateKey, activePeriodId]);
+
+  const attendanceStatusMap = useMemo(() => {
+    const map = new Map<string, AttendanceStatus>();
+    for (const [sid, rec] of periodRecordsByStudent.entries()) {
+      map.set(sid, rec.status);
+    }
+    return map;
+  }, [periodRecordsByStudent]);
+
+  const { presentCount, lateCount, absentCount, classMoodSummary } =
+    useMemo(() => {
+      let present = 0;
+      let late = 0;
+      const moodCounts = new Map<EmotionKey, number>();
+
+      for (const student of students) {
+        const rec = periodRecordsByStudent.get(student.id);
+        if (rec?.status === 'present') present++;
+        else if (rec?.status === 'late') late++;
+
+        if (rec && (rec.status === 'present' || rec.status === 'late') && rec.dominantEmotion) {
+          moodCounts.set(
+            rec.dominantEmotion,
+            (moodCounts.get(rec.dominantEmotion) ?? 0) + 1
+          );
+        }
+      }
+
+      const absent = Math.max(0, students.length - present - late);
+      let topMood: { dominant: EmotionKey; count: number } | null = null;
+      for (const [emo, count] of moodCounts.entries()) {
+        if (!topMood || count > topMood.count) {
+          topMood = { dominant: emo, count };
+        }
+      }
+
+      return {
+        presentCount: present,
+        lateCount: late,
+        absentCount: absent,
+        classMoodSummary: topMood,
+      };
+    }, [students, periodRecordsByStudent]);
+
+  const periodVisitorCount = useMemo(
+    () =>
+      visitorAlerts.filter(
+        (v) => v.dateKey === dateKey && v.periodId === activePeriodId
+      ).length,
+    [visitorAlerts, dateKey, activePeriodId]
+  );
+
+  useEffect(() => {
+    studentsRef.current = students;
+    if (students.length > 0) {
+      saveStoredStudents(students);
+    }
+  }, [students]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -113,14 +200,24 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
-    saveStoredSightings(sightings);
-  }, [sightings]);
+    attendanceRef.current = attendanceRecords;
+    saveStoredAttendance(attendanceRecords);
+  }, [attendanceRecords]);
+
+  useEffect(() => {
+    saveStoredVisitors(visitorAlerts);
+  }, [visitorAlerts]);
 
   useEffect(() => {
     facesRef.current = faces;
   }, [faces]);
 
-  // 1. Load local @vladmandic/face-api models and seed default team roster if none stored
+  useEffect(() => {
+    activePeriodIdRef.current = activePeriodId;
+    confirmStreakRef.current.clear();
+  }, [activePeriodId]);
+
+  // 1. Load local @vladmandic/face-api weights and seed default demo class
   useEffect(() => {
     let cancelled = false;
     async function boot() {
@@ -132,13 +229,13 @@ export default function App() {
         setBackendName(backend);
         setModelsReady(true);
 
-        const existing = loadStoredRoster();
+        const existing = loadStoredStudents();
         if (!existing || existing.length === 0) {
           setIsSeeding(true);
-          const seeded = await buildSeededTeamMembers();
+          const seeded = await buildSeededStudents();
           if (!cancelled && seeded.length > 0) {
-            setRoster(seeded);
-            saveStoredRoster(seeded);
+            setStudents(seeded);
+            saveStoredStudents(seeded);
           }
           if (!cancelled) setIsSeeding(false);
         }
@@ -158,7 +255,6 @@ export default function App() {
     };
   }, []);
 
-  // Clean up object URL on unmount or replacement
   useEffect(() => {
     return () => {
       if (uploadedImageUrl) {
@@ -167,7 +263,7 @@ export default function App() {
     };
   }, [uploadedImageUrl]);
 
-  // 2. Webcam stream lifecycle management
+  // 2. Webcam lifecycle
   const stopCamera = useCallback(() => {
     if (mediaStreamRef.current) {
       for (const track of mediaStreamRef.current.getTracks()) {
@@ -189,7 +285,7 @@ export default function App() {
     ) {
       setCameraStatus('error');
       setCameraError(
-        'This browser does not expose camera access. Switch to Studio Samples or Upload Photo to test recognition.'
+        'This browser does not expose camera access. Switch to Class Samples or Upload Photo to test roll call.'
       );
       return;
     }
@@ -218,16 +314,15 @@ export default function App() {
     } catch (err) {
       const message =
         err instanceof DOMException && err.name === 'NotAllowedError'
-          ? 'Camera permission was denied. Allow webcam access in your browser settings or use Studio Samples.'
+          ? 'Camera permission was denied. Allow webcam access in browser settings or switch to Class Samples.'
           : err instanceof DOMException && err.name === 'NotFoundError'
-            ? 'No webcam was detected on this device. Switch to Studio Samples or Upload Photo.'
-            : 'Unable to start the webcam feed. Check that no other app is locking the camera.';
+            ? 'No webcam detected on this device. Switch to Class Samples or Upload Photo.'
+            : 'Unable to start the classroom webcam feed. Ensure no other app is locking the camera.';
       setCameraStatus('error');
       setCameraError(message);
     }
   }, [stopCamera]);
 
-  // Auto-request webcam once models are ready when in webcam mode; stop when leaving webcam mode
   useEffect(() => {
     if (!modelsReady) return;
     if (source === 'webcam') {
@@ -242,95 +337,154 @@ export default function App() {
     };
   }, [modelsReady, source, startCamera, stopCamera]);
 
-  // Record sightings + trigger optional voice greetings with per-identity cooldown
-  const processArrivals = useCallback(
+  // Automatic Attendance Marking & Visitor Alert Processing
+  const processAttendanceDetections = useCallback(
     (
       detected: DetectedFace[],
       mediaEl: HTMLVideoElement | HTMLImageElement,
-      mirrorFlip: boolean
+      mirrorFlip: boolean,
+      isStaticImage: boolean
     ) => {
-      if (detected.length === 0) return;
-      const now = Date.now();
-      const newEntries: SightingLogEntry[] = [];
       const curSettings = settingsRef.current;
+      const curPeriodId = activePeriodIdRef.current;
+      const requiredFrames = isStaticImage ? 1 : curSettings.autoCheckInFrames;
+      const now = Date.now();
+
+      const seenStudentIds = new Set<string>();
+      const updates: Record<string, AttendanceRecord> = {};
+      let hasNewVisitor = false;
+      let visitorEntry: VisitorAlertEntry | null = null;
 
       for (const face of detected) {
-        const key = face.isKnown && face.memberId ? face.memberId : 'unknown';
-        const lastSeen = lastSightingMapRef.current.get(key) ?? 0;
+        if (face.isKnown && face.studentId) {
+          seenStudentIds.add(face.studentId);
+          const streak = (confirmStreakRef.current.get(face.studentId) ?? 0) + 1;
+          confirmStreakRef.current.set(face.studentId, streak);
 
-        if (now - lastSeen >= SIGHTING_COOLDOWN_MS) {
-          lastSightingMapRef.current.set(key, now);
-          const thumb = cropFaceThumbnail(mediaEl, face.box, mirrorFlip, 112);
-          newEntries.push({
-            id: `sight-${now}-${Math.random().toString(36).slice(2, 6)}`,
-            timestamp: now,
-            label: face.label,
-            role: face.role,
-            isKnown: face.isKnown,
-            memberId: face.memberId,
-            dominantEmotion: face.dominantEmotion,
-            emotionScore: face.dominantEmotionScore,
-            distance: face.distance,
-            thumbnailDataUrl: thumb,
-          });
-        }
+          const key = makeAttendanceKey(dateKey, curPeriodId, face.studentId);
+          const existing = attendanceRef.current[key];
+          const alreadyCheckedIn =
+            existing &&
+            (existing.status === 'present' || existing.status === 'late');
 
-        if (curSettings.voiceAnnounce) {
-          const lastSpoken = lastAnnounceMapRef.current.get(key) ?? 0;
-          if (now - lastSpoken >= curSettings.announceCooldownSec * 1000) {
-            lastAnnounceMapRef.current.set(key, now);
-            speakArrival(face);
+          if (!alreadyCheckedIn && streak >= requiredFrames) {
+            const nextStatus: AttendanceStatus =
+              curSettings.attendanceMode === 'late' ? 'late' : 'present';
+            const thumb = cropFaceThumbnail(mediaEl, face.box, mirrorFlip, 112);
+
+            updates[key] = {
+              key,
+              dateKey,
+              periodId: curPeriodId,
+              studentId: face.studentId,
+              status: nextStatus,
+              checkedInAt: now,
+              dominantEmotion: face.dominantEmotion,
+              emotionScore: face.dominantEmotionScore,
+              distance: face.distance,
+              method: 'face',
+              thumbnailDataUrl: thumb,
+            };
+
+            if (curSettings.voiceAnnounce) {
+              const lastSpoken =
+                lastAnnounceMapRef.current.get(face.studentId) ?? 0;
+              if (now - lastSpoken >= curSettings.announceCooldownSec * 1000) {
+                lastAnnounceMapRef.current.set(face.studentId, now);
+                speakSchoolArrival(face, nextStatus);
+              }
+            }
+          }
+        } else {
+          // Unregistered visitor alert with cooldown
+          if (
+            isStaticImage ||
+            now - lastVisitorAlertRef.current >= VISITOR_ALERT_COOLDOWN_MS
+          ) {
+            lastVisitorAlertRef.current = now;
+            hasNewVisitor = true;
+            visitorEntry = {
+              id: `visitor-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: now,
+              dateKey,
+              periodId: curPeriodId,
+              dominantEmotion: face.dominantEmotion,
+              emotionScore: face.dominantEmotionScore,
+              distance: face.distance,
+              thumbnailDataUrl: cropFaceThumbnail(
+                mediaEl,
+                face.box,
+                mirrorFlip,
+                112
+              ),
+            };
+
+            if (curSettings.voiceAnnounce) {
+              const lastSpoken = lastAnnounceMapRef.current.get('visitor') ?? 0;
+              if (now - lastSpoken >= curSettings.announceCooldownSec * 1000) {
+                lastAnnounceMapRef.current.set('visitor', now);
+                speakSchoolArrival(face, 'visitor');
+              }
+            }
           }
         }
       }
 
-      if (newEntries.length > 0) {
-        setSightings((prev) => [...newEntries, ...prev].slice(0, 60));
+      // Reset frame streaks for students no longer visible
+      for (const sid of Array.from(confirmStreakRef.current.keys())) {
+        if (!seenStudentIds.has(sid)) {
+          confirmStreakRef.current.delete(sid);
+        }
+      }
+
+      if (Object.keys(updates).length > 0) {
+        setAttendanceRecords((prev) => ({ ...prev, ...updates }));
+      }
+      if (hasNewVisitor && visitorEntry) {
+        const created = visitorEntry;
+        setVisitorAlerts((prev) => [created, ...prev].slice(0, 60));
       }
     },
-    []
+    [dateKey]
   );
 
-  // Helper to redraw HUD canvas cleanly with current media dimensions
+  // Redraw HUD overlay with current media geometry + attendance statuses
   const drawCurrentOverlay = useCallback(
     (detected: DetectedFace[]) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       if (source === 'webcam') {
         const video = videoRef.current;
-        const w = video?.videoWidth ?? 0;
-        const h = video?.videoHeight ?? 0;
         renderMirrorOverlay(
           canvas,
           detected,
-          w,
-          h,
+          video?.videoWidth ?? 0,
+          video?.videoHeight ?? 0,
           'cover',
           settingsRef.current,
-          settingsRef.current.isMirrored
+          settingsRef.current.isMirrored,
+          attendanceStatusMap
         );
       } else {
         const img = imageRef.current;
-        const w = img?.naturalWidth ?? 0;
-        const h = img?.naturalHeight ?? 0;
         renderMirrorOverlay(
           canvas,
           detected,
-          w,
-          h,
+          img?.naturalWidth ?? 0,
+          img?.naturalHeight ?? 0,
           'contain',
           settingsRef.current,
-          false
+          false,
+          attendanceStatusMap
         );
       }
     },
-    [source]
+    [source, attendanceStatusMap]
   );
 
-  // Re-draw overlay cleanly on viewport resize or display toggle changes
   useEffect(() => {
     drawCurrentOverlay(faces);
-  }, [faces, settings, drawCurrentOverlay, isFullscreen]);
+  }, [faces, settings, drawCurrentOverlay, isFullscreen, attendanceStatusMap]);
 
   useEffect(() => {
     const el = stageContainerRef.current;
@@ -342,7 +496,7 @@ export default function App() {
     return () => observer.disconnect();
   }, [drawCurrentOverlay]);
 
-  // 3. Real-time Webcam Inference Loop (non-overlapping async loop)
+  // 3. Live Webcam Inference Loop
   useEffect(() => {
     if (!modelsReady || source !== 'webcam' || cameraStatus !== 'active') {
       return;
@@ -351,6 +505,7 @@ export default function App() {
     let cancelled = false;
     let timerId: number | null = null;
     trackMemoryRef.current = [];
+    confirmStreakRef.current.clear();
 
     const runTick = async () => {
       if (cancelled) return;
@@ -364,7 +519,7 @@ export default function App() {
         try {
           const { result, nextTracks } = await analyzeFrame(
             video,
-            rosterRef.current,
+            studentsRef.current,
             settingsRef.current,
             trackMemoryRef.current
           );
@@ -372,14 +527,14 @@ export default function App() {
           trackMemoryRef.current = nextTracks;
           setFaces(result.faces);
           setInferenceMs(result.inferenceMs);
-          drawCurrentOverlay(result.faces);
-          processArrivals(
+          processAttendanceDetections(
             result.faces,
             video,
-            settingsRef.current.isMirrored
+            settingsRef.current.isMirrored,
+            false
           );
         } catch {
-          // Skip transient frame decode errors
+          // Skip transient decode errors
         }
       }
 
@@ -396,21 +551,14 @@ export default function App() {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [
-    modelsReady,
-    source,
-    cameraStatus,
-    drawCurrentOverlay,
-    processArrivals,
-  ]);
+  }, [modelsReady, source, cameraStatus, processAttendanceDetections]);
 
-  // 4. Static Image (Studio Samples / Uploaded Photo) Inference Trigger
+  // 4. Static Image (Class Samples / Uploaded Photo) Inference Trigger
   useEffect(() => {
     if (!modelsReady || source === 'webcam') return;
     const img = imageRef.current;
     if (!img || !img.complete || img.naturalWidth === 0) {
       setFaces([]);
-      drawCurrentOverlay([]);
       return;
     }
 
@@ -419,21 +567,14 @@ export default function App() {
 
     const runOnce = async () => {
       try {
-        const { result } = await analyzeFrame(
-          img,
-          roster,
-          settings,
-          []
-        );
+        const { result } = await analyzeFrame(img, students, settings, []);
         if (cancelled) return;
         setFaces(result.faces);
         setInferenceMs(result.inferenceMs);
-        drawCurrentOverlay(result.faces);
-        processArrivals(result.faces, img, false);
+        processAttendanceDetections(result.faces, img, false, true);
       } catch {
         if (!cancelled) {
           setFaces([]);
-          drawCurrentOverlay([]);
         }
       }
     };
@@ -448,13 +589,12 @@ export default function App() {
     activeSampleId,
     uploadedImageUrl,
     imageVersion,
-    roster,
+    students,
     settings,
-    drawCurrentOverlay,
-    processArrivals,
+    activePeriodId,
+    processAttendanceDetections,
   ]);
 
-  // Escape exits fullscreen kiosk mode
   useEffect(() => {
     if (!isFullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -475,7 +615,8 @@ export default function App() {
   const handleChangeSource = useCallback((nextSource: MirrorSource) => {
     setFaces([]);
     setInferenceMs(null);
-    lastSightingMapRef.current.clear();
+    confirmStreakRef.current.clear();
+    lastVisitorAlertRef.current = 0;
     setSource(nextSource);
   }, []);
 
@@ -511,7 +652,7 @@ export default function App() {
     const { el, mirror } = getActiveMediaElement();
     if (!el) {
       throw new Error(
-        'No active mirror feed. Enable the webcam or select a photo first.'
+        'NO ACTIVE CAMERA OR PHOTO FEED. ENABLE WEBCAM OR PICK A CLASS SAMPLE FIRST.'
       );
     }
     return extractEnrollmentCaptureFromSource(el, mirror);
@@ -536,82 +677,133 @@ export default function App() {
     setEnrollModalOpen(true);
   }, []);
 
-  const handleSaveMember = useCallback(
+  const handleSaveStudent = useCallback(
     (payload: {
       name: string;
-      role: string;
-      greeting: string;
+      rollNumber: string;
+      gradeSection: string;
+      homeroomNote: string;
       captures: PendingEnrollmentCapture[];
     }) => {
-      const newMember: TeamMember = {
-        id: `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      const newStudent: StudentProfile = {
+        id: `student-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        rollNumber: payload.rollNumber,
         name: payload.name,
-        role: payload.role,
-        greeting: payload.greeting,
+        gradeSection: payload.gradeSection,
+        homeroomNote: payload.homeroomNote,
         avatarDataUrl: payload.captures[0]?.thumbnailDataUrl ?? '',
         descriptors: payload.captures.map((c) => c.descriptor),
         enrolledAt: Date.now(),
       };
-      setRoster((prev) => [newMember, ...prev]);
-      lastSightingMapRef.current.delete('unknown');
+      setStudents((prev) => [...prev, newStudent]);
+      lastVisitorAlertRef.current = 0;
     },
     []
   );
 
-  const handleAddLiveSampleToMember = useCallback(
-    async (memberId: string) => {
+  const handleAddLiveSampleToStudent = useCallback(
+    async (studentId: string) => {
       const capture = await handleCaptureFromMirror();
-      setRoster((prev) =>
-        prev.map((m) =>
-          m.id === memberId
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === studentId
             ? {
-                ...m,
-                descriptors: [...m.descriptors, capture.descriptor].slice(-8),
-                avatarDataUrl: m.avatarDataUrl || capture.thumbnailDataUrl,
+                ...s,
+                descriptors: [...s.descriptors, capture.descriptor].slice(-8),
+                avatarDataUrl: s.avatarDataUrl || capture.thumbnailDataUrl,
               }
-            : m
+            : s
         )
       );
     },
     [handleCaptureFromMirror]
   );
 
-  const handleRemoveMember = useCallback((memberId: string) => {
-    setRoster((prev) => {
-      const next = prev.filter((m) => m.id !== memberId);
+  const handleRemoveStudent = useCallback((studentId: string) => {
+    setStudents((prev) => {
+      const next = prev.filter((s) => s.id !== studentId);
       if (next.length === 0) {
-        clearStoredRoster();
+        clearStoredStudents();
       } else {
-        saveStoredRoster(next);
+        saveStoredStudents(next);
       }
       return next;
     });
   }, []);
 
-  const handleImportRoster = useCallback((imported: TeamMember[]) => {
-    setRoster((prev) => {
-      const existingByName = new Map(
-        prev.map((m) => [m.name.toLowerCase(), m])
-      );
+  const handleImportStudents = useCallback((imported: StudentProfile[]) => {
+    setStudents((prev) => {
+      const map = new Map(prev.map((s) => [s.rollNumber.toLowerCase(), s]));
       for (const item of imported) {
-        existingByName.set(item.name.toLowerCase(), item);
+        map.set(item.rollNumber.toLowerCase(), item);
       }
-      const merged = Array.from(existingByName.values());
-      saveStoredRoster(merged);
+      const merged = Array.from(map.values());
+      saveStoredStudents(merged);
       return merged;
     });
   }, []);
 
-  const handleResetDefaultTeam = useCallback(async () => {
+  const handleResetDemoClass = useCallback(async () => {
     setIsSeeding(true);
     try {
-      const seeded = await buildSeededTeamMembers();
-      setRoster(seeded);
-      saveStoredRoster(seeded);
+      const seeded = await buildSeededStudents();
+      setStudents(seeded);
+      saveStoredStudents(seeded);
     } finally {
       setIsSeeding(false);
     }
   }, []);
+
+  const handleManualMark = useCallback(
+    (studentId: string, status: AttendanceStatus) => {
+      const key = makeAttendanceKey(dateKey, activePeriodId, studentId);
+      setAttendanceRecords((prev) => {
+        if (status === 'absent') {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        }
+        const existing = prev[key];
+        return {
+          ...prev,
+          [key]: {
+            key,
+            dateKey,
+            periodId: activePeriodId,
+            studentId,
+            status,
+            checkedInAt: existing?.checkedInAt ?? Date.now(),
+            dominantEmotion: existing?.dominantEmotion ?? null,
+            emotionScore: existing?.emotionScore ?? null,
+            distance: existing?.distance ?? null,
+            method: 'manual',
+            thumbnailDataUrl: existing?.thumbnailDataUrl ?? '',
+          },
+        };
+      });
+    },
+    [dateKey, activePeriodId]
+  );
+
+  const handleResetPeriod = useCallback(() => {
+    const prefix = `${dateKey}::${activePeriodId}::`;
+    confirmStreakRef.current.clear();
+    setAttendanceRecords((prev) => {
+      const next: Record<string, AttendanceRecord> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+  }, [dateKey, activePeriodId]);
+
+  const handleClearVisitors = useCallback(() => {
+    setVisitorAlerts((prev) =>
+      prev.filter(
+        (v) => !(v.dateKey === dateKey && v.periodId === activePeriodId)
+      )
+    );
+  }, [dateKey, activePeriodId]);
 
   const handleTakeSnapshot = useCallback(async () => {
     const { el, mirror } = getActiveMediaElement();
@@ -621,8 +813,8 @@ export default function App() {
     const blob = await exportCompositeSnapshot(el, canvas, fit, mirror);
     if (!blob) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    triggerFileDownload(blob, `lumen-mirror-${stamp}.png`);
-    setSnapshotFeedback('Snapshot saved');
+    triggerFileDownload(blob, `school-attendance-${stamp}.png`);
+    setSnapshotFeedback('SNAPSHOT SAVED');
     window.setTimeout(() => setSnapshotFeedback(null), 2200);
   }, [getActiveMediaElement, source]);
 
@@ -632,129 +824,162 @@ export default function App() {
       (source === 'samples' && Boolean(activeSampleId)) ||
       (source === 'upload' && Boolean(uploadedImageUrl)));
 
+  const suggestedRoll = useMemo(
+    () => suggestNextRollNumber(students),
+    [students]
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#07090E] text-slate-100">
-      <TopHeader
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        onOpenEnroll={handleOpenEnrollModal}
+    <div className="min-h-screen flex flex-col campus-backdrop text-[#0F2140] relative">
+      {/* Subtle architectural collegiate notebook grid behind frosted glass */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 campus-grid-overlay z-0"
       />
 
-      {/* Asymmetric Split Console: Dominant Mirror Stage + Right Inspection Column */}
-      <main className="flex-1 flex flex-col lg:flex-row min-h-0 lg:h-[calc(100vh-3.5rem)]">
-        <MirrorStage
-          source={source}
-          onChangeSource={handleChangeSource}
-          modelsReady={modelsReady}
-          modelProgress={modelProgress}
-          modelError={modelError}
-          cameraStatus={cameraStatus}
-          cameraError={cameraError}
-          onStartCamera={() => void startCamera()}
-          videoRef={videoRef}
-          imageRef={imageRef}
-          canvasRef={canvasRef}
-          stageContainerRef={stageContainerRef}
-          samples={STUDIO_SAMPLES}
-          activeSampleId={activeSampleId}
-          onSelectSample={(id) => {
-            setActiveSampleId(id);
-            setImageVersion((v) => v + 1);
-          }}
-          uploadedImageUrl={uploadedImageUrl}
-          onUploadTestPhoto={handleUploadTestPhoto}
-          onImageLoaded={() => setImageVersion((v) => v + 1)}
-          faces={faces}
-          settings={settings}
-          onUpdateSettings={handleUpdateSettings}
-          isFullscreen={isFullscreen}
-          onToggleFullscreen={() => setIsFullscreen((f) => !f)}
-          onTakeSnapshot={() => void handleTakeSnapshot()}
-          onEnrollUnknownFace={handleEnrollUnknownFace}
-          snapshotFeedback={snapshotFeedback}
+      <div className="relative z-10 flex flex-col min-h-screen">
+        <TopHeader
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          onOpenEnroll={handleOpenEnrollModal}
         />
 
-        {/* Right Inspection & Management Column */}
-        {!isFullscreen && (
-          <aside className="w-full lg:w-[390px] xl:w-[420px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800/90 bg-[#0A0E16] flex flex-col min-h-[420px] lg:min-h-0">
-            {/* Compact Mobile / Tablet Panel Tabs (hidden on desktop since TopHeader nav controls them) */}
-            <div className="flex md:hidden border-b border-slate-800/90 px-3 py-2 gap-1 bg-[#07090E]">
-              {(
-                [
-                  { id: 'inspector', label: 'Inspector' },
-                  { id: 'roster', label: 'Roster' },
-                  { id: 'log', label: 'Activity' },
-                  { id: 'calibration', label: 'Calibrate' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    activeTab === tab.id
-                      ? 'bg-slate-800 text-slate-50'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+        {/* Asymmetric Frosted-Glass Split Console */}
+        <main className="flex-1 flex flex-col lg:flex-row gap-4 p-4 lg:p-5 min-h-0 lg:h-[calc(100vh-4rem)]">
+          <MirrorStage
+            source={source}
+            onChangeSource={handleChangeSource}
+            periods={CLASS_PERIODS}
+            activePeriodId={activePeriodId}
+            onChangePeriod={setActivePeriodId}
+            modelsReady={modelsReady}
+            modelProgress={modelProgress}
+            modelError={modelError}
+            cameraStatus={cameraStatus}
+            cameraError={cameraError}
+            onStartCamera={() => void startCamera()}
+            videoRef={videoRef}
+            imageRef={imageRef}
+            canvasRef={canvasRef}
+            stageContainerRef={stageContainerRef}
+            samples={SCHOOL_SAMPLES}
+            activeSampleId={activeSampleId}
+            onSelectSample={(id) => {
+              setActiveSampleId(id);
+              setImageVersion((v) => v + 1);
+            }}
+            uploadedImageUrl={uploadedImageUrl}
+            onUploadTestPhoto={handleUploadTestPhoto}
+            onImageLoaded={() => setImageVersion((v) => v + 1)}
+            faces={faces}
+            periodRecordsByStudent={periodRecordsByStudent}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={() => setIsFullscreen((f) => !f)}
+            onTakeSnapshot={() => void handleTakeSnapshot()}
+            onEnrollUnknownFace={handleEnrollUnknownFace}
+            snapshotFeedback={snapshotFeedback}
+          />
 
-            <div className="flex-1 min-h-0 overflow-hidden">
-              {activeTab === 'inspector' && (
-                <InspectorPanel
-                  faces={faces}
-                  settings={settings}
-                  rosterCount={roster.length}
-                  inferenceMs={inferenceMs}
-                  onUpdateSettings={handleUpdateSettings}
-                  onEnrollUnknownFace={handleEnrollUnknownFace}
-                  onOpenEnrollModal={handleOpenEnrollModal}
-                />
-              )}
+          {/* Right Frosted-Glass School Console */}
+          {!isFullscreen && (
+            <aside className="w-full lg:w-[400px] xl:w-[430px] shrink-0 glass-pane rounded-2xl flex flex-col min-h-[440px] lg:min-h-0 overflow-hidden">
+              {/* Mobile / Tablet Panel Switcher */}
+              <div className="flex md:hidden border-b border-white/80 px-3 py-2 gap-1 bg-white/35">
+                {(
+                  [
+                    { id: 'rollcall', label: 'ROLL CALL' },
+                    { id: 'sheet', label: 'SHEET' },
+                    { id: 'students', label: 'STUDENTS' },
+                    { id: 'calibration', label: 'TUNE' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`flex-1 py-2 text-[10px] font-bold tracking-[0.08em] uppercase rounded-lg transition-colors whitespace-nowrap ${
+                      activeTab === tab.id
+                        ? 'bg-[#1D4ED8] text-white'
+                        : 'text-[#365077] hover:text-[#0F2140]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
 
-              {activeTab === 'roster' && (
-                <RosterPanel
-                  roster={roster}
-                  canCaptureLive={canCaptureLive}
-                  isSeeding={isSeeding}
-                  onOpenEnroll={handleOpenEnrollModal}
-                  onAddLiveSample={handleAddLiveSampleToMember}
-                  onRemoveMember={handleRemoveMember}
-                  onImportRoster={handleImportRoster}
-                  onResetDefaultTeam={handleResetDefaultTeam}
-                />
-              )}
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {activeTab === 'rollcall' && (
+                  <InspectorPanel
+                    faces={faces}
+                    settings={settings}
+                    activePeriod={activePeriod}
+                    dateKey={dateKey}
+                    totalStudents={students.length}
+                    presentCount={presentCount}
+                    lateCount={lateCount}
+                    absentCount={absentCount}
+                    visitorCount={periodVisitorCount}
+                    periodRecordsByStudent={periodRecordsByStudent}
+                    classMoodSummary={classMoodSummary}
+                    inferenceMs={inferenceMs}
+                    onUpdateSettings={handleUpdateSettings}
+                    onEnrollUnknownFace={handleEnrollUnknownFace}
+                    onOpenEnrollModal={handleOpenEnrollModal}
+                    onOpenSheet={() => setActiveTab('sheet')}
+                  />
+                )}
 
-              {activeTab === 'log' && (
-                <ActivityLogPanel
-                  entries={sightings}
-                  onClearLog={() => setSightings([])}
-                />
-              )}
+                {activeTab === 'sheet' && (
+                  <ActivityLogPanel
+                    students={students}
+                    attendanceRecords={attendanceRecords}
+                    visitorAlerts={visitorAlerts}
+                    activePeriod={activePeriod}
+                    dateKey={dateKey}
+                    onManualMark={handleManualMark}
+                    onResetPeriod={handleResetPeriod}
+                    onClearVisitors={handleClearVisitors}
+                  />
+                )}
 
-              {activeTab === 'calibration' && (
-                <CalibrationPanel
-                  settings={settings}
-                  backendName={backendName}
-                  inferenceMs={inferenceMs}
-                  onUpdateSettings={handleUpdateSettings}
-                  onResetSettings={() => setSettings(DEFAULT_SETTINGS)}
-                />
-              )}
-            </div>
-          </aside>
-        )}
-      </main>
+                {activeTab === 'students' && (
+                  <RosterPanel
+                    students={students}
+                    canCaptureLive={canCaptureLive}
+                    isSeeding={isSeeding}
+                    onOpenEnroll={handleOpenEnrollModal}
+                    onAddLiveSample={handleAddLiveSampleToStudent}
+                    onRemoveStudent={handleRemoveStudent}
+                    onImportStudents={handleImportStudents}
+                    onResetDemoClass={handleResetDemoClass}
+                  />
+                )}
+
+                {activeTab === 'calibration' && (
+                  <CalibrationPanel
+                    settings={settings}
+                    backendName={backendName}
+                    inferenceMs={inferenceMs}
+                    onUpdateSettings={handleUpdateSettings}
+                    onResetSettings={() => setSettings(DEFAULT_SETTINGS)}
+                  />
+                )}
+              </div>
+            </aside>
+          )}
+        </main>
+      </div>
 
       <EnrollModal
         isOpen={enrollModalOpen}
+        suggestedRollNumber={suggestedRoll}
         initialCapture={initialEnrollCapture}
         canCaptureFromMirror={canCaptureLive}
         onCaptureFromMirror={handleCaptureFromMirror}
-        onSaveMember={handleSaveMember}
+        onSaveStudent={handleSaveStudent}
         onClose={() => setEnrollModalOpen(false)}
       />
     </div>

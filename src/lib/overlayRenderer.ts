@@ -1,4 +1,8 @@
-import type { DetectedFace, MirrorSettings } from '../types/mirror';
+import type {
+  AttendanceStatus,
+  DetectedFace,
+  MirrorSettings,
+} from '../types/mirror';
 import { EMOTION_META } from './greetings';
 
 export interface MediaProjection {
@@ -10,10 +14,6 @@ export interface MediaProjection {
   renderedH: number;
 }
 
-/**
- * Computes exact rendered rectangle for an object-contain or object-cover media element
- * inside its container so overlay bounding boxes and 68-point landmarks align pixel-for-pixel.
- */
 export function computeMediaProjection(
   containerW: number,
   containerH: number,
@@ -70,21 +70,42 @@ export function computeMediaProjection(
 }
 
 const LANDMARK_CHAINS: Array<{ indices: number[]; closed?: boolean }> = [
-  { indices: range(0, 16) }, // Jawline
-  { indices: range(17, 21) }, // Left eyebrow
-  { indices: range(22, 26) }, // Right eyebrow
-  { indices: range(27, 30) }, // Nose bridge
-  { indices: range(31, 35) }, // Nose base
-  { indices: range(36, 41), closed: true }, // Left eye
-  { indices: range(42, 47), closed: true }, // Right eye
-  { indices: range(48, 59), closed: true }, // Outer lips
-  { indices: range(60, 67), closed: true }, // Inner lips
+  { indices: range(0, 16) },
+  { indices: range(17, 21) },
+  { indices: range(22, 26) },
+  { indices: range(27, 30) },
+  { indices: range(31, 35) },
+  { indices: range(36, 41), closed: true },
+  { indices: range(42, 47), closed: true },
+  { indices: range(48, 59), closed: true },
+  { indices: range(60, 67), closed: true },
 ];
 
 function range(start: number, end: number): number[] {
   const out: number[] = [];
   for (let i = start; i <= end; i++) out.push(i);
   return out;
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
 }
 
 export function renderMirrorOverlay(
@@ -94,7 +115,8 @@ export function renderMirrorOverlay(
   mediaH: number,
   fit: 'contain' | 'cover',
   settings: MirrorSettings,
-  mirrorX: boolean
+  mirrorX: boolean,
+  attendanceStatusByStudent?: Map<string, AttendanceStatus>
 ): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const displayW = canvas.clientWidth;
@@ -121,7 +143,6 @@ export function renderMirrorOverlay(
   }
 
   const proj = computeMediaProjection(displayW, displayH, mediaW, mediaH, fit);
-
   const mapX = (rawX: number) => {
     const projected = proj.offsetX + rawX * proj.scaleX;
     return mirrorX ? displayW - projected : projected;
@@ -129,10 +150,26 @@ export function renderMirrorOverlay(
   const mapY = (rawY: number) => proj.offsetY + rawY * proj.scaleY;
 
   for (const face of faces) {
-    const accent = face.isKnown ? '#06B6D4' : '#F59E0B';
-    const accentSoft = face.isKnown
-      ? 'rgba(6, 182, 212, 0.28)'
-      : 'rgba(245, 158, 11, 0.28)';
+    const attendanceStatus =
+      face.isKnown && face.studentId
+        ? attendanceStatusByStudent?.get(face.studentId)
+        : undefined;
+
+    const accent = !face.isKnown
+      ? '#F59E0B'
+      : attendanceStatus === 'late'
+        ? '#F59E0B'
+        : attendanceStatus === 'present'
+          ? '#10B981'
+          : '#38BDF8';
+
+    const accentSoft = !face.isKnown
+      ? 'rgba(245, 158, 11, 0.34)'
+      : attendanceStatus === 'late'
+        ? 'rgba(245, 158, 11, 0.34)'
+        : attendanceStatus === 'present'
+          ? 'rgba(16, 185, 129, 0.34)'
+          : 'rgba(56, 189, 248, 0.34)';
 
     const rawLeft = proj.offsetX + face.box.x * proj.scaleX;
     const rawW = face.box.width * proj.scaleX;
@@ -144,10 +181,11 @@ export function renderMirrorOverlay(
     // 1. Optional 68-point facial landmark geometry
     if (settings.showLandmarks && face.landmarks.length >= 68) {
       ctx.save();
-      ctx.strokeStyle = face.isKnown
-        ? 'rgba(34, 211, 238, 0.45)'
-        : 'rgba(251, 191, 36, 0.45)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle =
+        !face.isKnown || attendanceStatus === 'late'
+          ? 'rgba(252, 211, 77, 0.55)'
+          : 'rgba(110, 231, 183, 0.55)';
+      ctx.lineWidth = 1.1;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
@@ -164,76 +202,84 @@ export function renderMirrorOverlay(
         ctx.stroke();
       }
 
-      ctx.fillStyle = face.isKnown
-        ? 'rgba(103, 232, 249, 0.72)'
-        : 'rgba(252, 211, 77, 0.72)';
+      ctx.fillStyle =
+        !face.isKnown || attendanceStatus === 'late'
+          ? 'rgba(253, 224, 71, 0.82)'
+          : 'rgba(167, 243, 208, 0.85)';
       for (const pt of face.landmarks) {
         ctx.beginPath();
-        ctx.arc(mapX(pt.x), mapY(pt.y), 1.35, 0, Math.PI * 2);
+        ctx.arc(mapX(pt.x), mapY(pt.y), 1.4, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
     }
 
-    // 2. Architectural corner reticle brackets & hairline perimeter
+    // 2. Optical corner brackets + frosted school attendance nameplate
     if (settings.showFrame) {
-      const cornerLen = Math.max(14, Math.min(28, Math.min(w, h) * 0.18));
+      const cornerLen = Math.max(16, Math.min(30, Math.min(w, h) * 0.18));
 
       ctx.save();
-      // Subtle full hairline frame
       ctx.strokeStyle = accentSoft;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1.2;
       ctx.strokeRect(x, y, w, h);
 
-      // Crisp optical corner brackets
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 2.25;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      // Top-left
       ctx.moveTo(x, y + cornerLen);
       ctx.lineTo(x, y);
       ctx.lineTo(x + cornerLen, y);
-      // Top-right
       ctx.moveTo(x + w - cornerLen, y);
       ctx.lineTo(x + w, y);
       ctx.lineTo(x + w, y + cornerLen);
-      // Bottom-right
       ctx.moveTo(x + w, y + h - cornerLen);
       ctx.lineTo(x + w, y + h);
       ctx.lineTo(x + w - cornerLen, y + h);
-      // Bottom-left
       ctx.moveTo(x + cornerLen, y + h);
       ctx.lineTo(x, y + h);
       ctx.lineTo(x, y + h - cornerLen);
       ctx.stroke();
       ctx.restore();
 
-      // 3. Nameplate HUD (clamped cleanly inside viewport)
-      const primaryText = face.label;
+      const primaryText = face.isKnown
+        ? `${face.label.toUpperCase()}${
+            face.rollNumber ? ` · ${face.rollNumber}` : ''
+          }`
+        : 'UNKNOWN VISITOR';
+
+      const statusLabel = !face.isKnown
+        ? 'NOT ENROLLED'
+        : attendanceStatus === 'present'
+          ? 'PRESENT'
+          : attendanceStatus === 'late'
+            ? 'LATE'
+            : 'VERIFYING';
+
       const emotionMeta = EMOTION_META[face.dominantEmotion];
       const emotionPct = Math.round(face.dominantEmotionScore * 100);
-      const secondaryParts: string[] = [];
+      const secondaryParts: string[] = [statusLabel];
 
       if (settings.showEmotions) {
         secondaryParts.push(`${emotionMeta.label} ${emotionPct}%`);
       }
       if (face.isKnown) {
-        secondaryParts.push(`${face.confidence}% match`);
-      } else if (face.distance !== null) {
-        secondaryParts.push(`d=${face.distance.toFixed(2)}`);
+        secondaryParts.push(`${face.confidence}% MATCH`);
       }
       const secondaryText = secondaryParts.join(' · ');
 
       ctx.save();
-      ctx.font = '600 14px "Plus Jakarta Sans", system-ui, sans-serif';
+      const titleFont =
+        '700 13px "Century Gothic", "CenturyGothic", "Didact Gothic", "Jost", sans-serif';
+      const metaFont = '600 10.5px "IBM Plex Mono", monospace';
+      ctx.font = titleFont;
       const primaryW = ctx.measureText(primaryText).width;
-      ctx.font = '500 11px "IBM Plex Mono", monospace';
-      const secondaryW = secondaryText ? ctx.measureText(secondaryText).width : 0;
+      ctx.font = metaFont;
+      const secondaryW = ctx.measureText(secondaryText).width;
 
-      const padX = 11;
-      const padY = 7;
+      const padX = 12;
+      const padY = 8;
       const tagW = Math.max(primaryW, secondaryW) + padX * 2;
-      const tagH = secondaryText ? 42 : 28;
+      const tagH = 44;
 
       let tagX = x;
       if (tagX + tagW > displayW - 10) {
@@ -241,51 +287,61 @@ export function renderMirrorOverlay(
       }
       if (tagX < 10) tagX = 10;
 
-      let tagY = y - tagH - 8;
+      let tagY = y - tagH - 10;
       if (tagY < 10) {
-        tagY = Math.min(displayH - tagH - 10, y + h + 8);
+        tagY = Math.min(displayH - tagH - 10, y + h + 10);
       }
 
-      // Scrim plate with crisp 1px border (zero heavy shadow, high 4.5:1 legibility)
-      ctx.fillStyle = 'rgba(7, 9, 14, 0.88)';
-      ctx.fillRect(tagX, tagY, tagW, tagH);
+      // Frosted dark-navy glass nameplate with crisp luminous highlight border
+      drawRoundedRect(ctx, tagX, tagY, tagW, tagH, 8);
+      ctx.fillStyle = 'rgba(11, 25, 50, 0.80)';
+      ctx.fill();
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(tagX + 0.5, tagY + 0.5, tagW - 1, tagH - 1);
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
 
-      // Name text
-      ctx.fillStyle = face.isKnown ? '#F8FAFC' : '#FDE68A';
-      ctx.font = '600 14px "Plus Jakarta Sans", system-ui, sans-serif';
+      // Inner top glass reflection line
+      ctx.beginPath();
+      ctx.moveTo(tagX + 8, tagY + 1.5);
+      ctx.lineTo(tagX + tagW - 8, tagY + 1.5);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = face.isKnown ? '#FFFFFF' : '#FDE68A';
+      ctx.font = titleFont;
       ctx.textBaseline = 'top';
       ctx.fillText(primaryText, tagX + padX, tagY + padY);
 
-      // Emotion & match metadata line
-      if (secondaryText) {
-        ctx.fillStyle = face.isKnown ? '#67E8F9' : '#FCD34D';
-        ctx.font = '500 11px "IBM Plex Mono", monospace';
-        ctx.fillText(secondaryText, tagX + padX, tagY + padY + 18);
-      }
+      ctx.fillStyle =
+        !face.isKnown || attendanceStatus === 'late'
+          ? '#FCD34D'
+          : attendanceStatus === 'present'
+            ? '#6EE7B7'
+            : '#7DD3FC';
+      ctx.font = metaFont;
+      ctx.fillText(secondaryText, tagX + padX, tagY + padY + 18);
       ctx.restore();
     } else if (settings.showEmotions) {
-      // Compact floating emotion-only label if frame is hidden
       const emotionMeta = EMOTION_META[face.dominantEmotion];
-      const text = `${face.label} · ${emotionMeta.label} ${Math.round(
+      const text = `${face.label.toUpperCase()} · ${emotionMeta.label} ${Math.round(
         face.dominantEmotionScore * 100
       )}%`;
       ctx.save();
-      ctx.font = '500 12px "IBM Plex Mono", monospace';
-      const tw = ctx.measureText(text).width + 18;
-      const th = 26;
+      ctx.font = '600 11px "IBM Plex Mono", monospace';
+      const tw = ctx.measureText(text).width + 20;
+      const th = 28;
       const tx = Math.max(10, Math.min(displayW - tw - 10, x));
       const ty = Math.max(10, y - th - 6);
-      ctx.fillStyle = 'rgba(7, 9, 14, 0.86)';
-      ctx.fillRect(tx, ty, tw, th);
+      drawRoundedRect(ctx, tx, ty, tw, th, 7);
+      ctx.fillStyle = 'rgba(11, 25, 50, 0.82)';
+      ctx.fill();
       ctx.strokeStyle = accent;
       ctx.lineWidth = 1;
-      ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, th - 1);
-      ctx.fillStyle = '#F8FAFC';
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
       ctx.textBaseline = 'middle';
-      ctx.fillText(text, tx + 9, ty + th / 2);
+      ctx.fillText(text, tx + 10, ty + th / 2);
       ctx.restore();
     }
   }
@@ -293,10 +349,6 @@ export function renderMirrorOverlay(
   ctx.restore();
 }
 
-/**
- * Composites the live video/image frame (respecting mirror flip) + HUD overlay canvas
- * into a crisp downloadable PNG snapshot.
- */
 export function exportCompositeSnapshot(
   source: HTMLVideoElement | HTMLImageElement,
   overlayCanvas: HTMLCanvasElement,
@@ -319,7 +371,7 @@ export function exportCompositeSnapshot(
       ? source.videoHeight
       : source.naturalHeight;
 
-  ctx.fillStyle = '#07090E';
+  ctx.fillStyle = '#0F2140';
   ctx.fillRect(0, 0, out.width, out.height);
 
   if (mediaW && mediaH) {
@@ -345,7 +397,6 @@ export function exportCompositeSnapshot(
     ctx.restore();
   }
 
-  // Draw crisp HUD overlay right on top (already unflipped)
   ctx.drawImage(overlayCanvas, 0, 0, out.width, out.height);
 
   return new Promise((resolve) => {

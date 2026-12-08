@@ -1,5 +1,5 @@
 import * as faceapi from '@vladmandic/face-api';
-import { STUDIO_SAMPLES } from '../data/studioSamples';
+import { SCHOOL_SAMPLES } from '../data/studioSamples';
 import type {
   BoundingBox,
   DetectedFace,
@@ -7,7 +7,7 @@ import type {
   EmotionScores,
   MirrorSettings,
   PendingEnrollmentCapture,
-  TeamMember,
+  StudentProfile,
 } from '../types/mirror';
 import { EMOTION_ORDER } from './greetings';
 
@@ -16,7 +16,7 @@ const FALLBACK_CDN_MODEL_URL =
   'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
 
 let modelsLoaded = false;
-let activeBackend = 'initializing';
+let activeBackend = 'INITIALIZING';
 
 export interface ModelLoadProgress {
   step: string;
@@ -39,11 +39,11 @@ export async function initFaceModels(
   onProgress?: (progress: ModelLoadProgress) => void
 ): Promise<string> {
   if (modelsLoaded) {
-    onProgress?.({ step: 'Vision models ready', percent: 100 });
+    onProgress?.({ step: 'ATTENDANCE VISION READY', percent: 100 });
     return activeBackend;
   }
 
-  onProgress?.({ step: 'Initializing TensorFlow runtime', percent: 12 });
+  onProgress?.({ step: 'INITIALIZING NEURAL ENGINE', percent: 12 });
 
   interface TfBackendRuntime {
     setBackend?: (name: string) => Promise<boolean>;
@@ -64,26 +64,26 @@ export async function initFaceModels(
       }
       activeBackend =
         typeof tfRuntime.getBackend === 'function'
-          ? tfRuntime.getBackend() || 'webgl'
-          : 'webgl';
+          ? (tfRuntime.getBackend() || 'webgl').toUpperCase()
+          : 'WEBGL';
     } else {
-      activeBackend = 'webgl';
+      activeBackend = 'WEBGL';
     }
   } catch {
-    activeBackend = 'cpu';
+    activeBackend = 'CPU';
   }
 
   const loadFromUri = async (baseUrl: string) => {
-    onProgress?.({ step: 'Loading face detector network', percent: 30 });
+    onProgress?.({ step: 'LOADING FACE DETECTOR', percent: 30 });
     await faceapi.nets.tinyFaceDetector.loadFromUri(baseUrl);
 
-    onProgress?.({ step: 'Loading 68-point landmark mesh', percent: 54 });
+    onProgress?.({ step: 'LOADING 68-POINT LANDMARK MESH', percent: 54 });
     await faceapi.nets.faceLandmark68Net.loadFromUri(baseUrl);
 
-    onProgress?.({ step: 'Loading emotion classifier', percent: 74 });
+    onProgress?.({ step: 'LOADING STUDENT MOOD CLASSIFIER', percent: 74 });
     await faceapi.nets.faceExpressionNet.loadFromUri(baseUrl);
 
-    onProgress?.({ step: 'Loading 128-d identity encoder', percent: 92 });
+    onProgress?.({ step: 'LOADING 128-D STUDENT ENCODER', percent: 92 });
     await faceapi.nets.faceRecognitionNet.loadFromUri(baseUrl);
   };
 
@@ -94,7 +94,7 @@ export async function initFaceModels(
   }
 
   modelsLoaded = true;
-  onProgress?.({ step: 'Vision models ready', percent: 100 });
+  onProgress?.({ step: 'ATTENDANCE VISION READY', percent: 100 });
   return activeBackend;
 }
 
@@ -102,10 +102,8 @@ export function getActiveBackend(): string {
   return activeBackend;
 }
 
-function normalizeEmotions(
-  raw: faceapi.FaceExpressions
-): EmotionScores {
-  const scores: EmotionScores = {
+function normalizeEmotions(raw: faceapi.FaceExpressions): EmotionScores {
+  return {
     happy: clamp01(raw.happy ?? 0),
     surprised: clamp01(raw.surprised ?? 0),
     neutral: clamp01(raw.neutral ?? 0),
@@ -114,7 +112,6 @@ function normalizeEmotions(
     fearful: clamp01(raw.fearful ?? 0),
     disgusted: clamp01(raw.disgusted ?? 0),
   };
-  return scores;
 }
 
 function clamp01(v: number): number {
@@ -137,46 +134,46 @@ function findDominantEmotion(scores: EmotionScores): {
   return { key: bestKey, score: Math.max(0, bestVal) };
 }
 
-function matchDescriptorToRoster(
+function matchDescriptorToStudents(
   descriptor: Float32Array,
-  roster: TeamMember[],
+  students: StudentProfile[],
   threshold: number
 ): {
-  member: TeamMember | null;
+  student: StudentProfile | null;
   bestDistance: number | null;
 } {
-  if (roster.length === 0) {
-    return { member: null, bestDistance: null };
+  if (students.length === 0) {
+    return { student: null, bestDistance: null };
   }
 
-  let bestMember: TeamMember | null = null;
+  let bestStudent: StudentProfile | null = null;
   let minDistance = Number.POSITIVE_INFINITY;
 
-  for (const member of roster) {
-    for (const refDescriptor of member.descriptors) {
+  for (const student of students) {
+    for (const refDescriptor of student.descriptors) {
       if (refDescriptor.length !== descriptor.length) continue;
       const dist = faceapi.euclideanDistance(descriptor, refDescriptor);
       if (dist < minDistance) {
         minDistance = dist;
-        bestMember = member;
+        bestStudent = student;
       }
     }
   }
 
   if (!Number.isFinite(minDistance)) {
-    return { member: null, bestDistance: null };
+    return { student: null, bestDistance: null };
   }
 
-  if (bestMember && minDistance <= threshold) {
-    return { member: bestMember, bestDistance: minDistance };
+  if (bestStudent && minDistance <= threshold) {
+    return { student: bestStudent, bestDistance: minDistance };
   }
 
-  return { member: null, bestDistance: minDistance };
+  return { student: null, bestDistance: minDistance };
 }
 
 export async function analyzeFrame(
   input: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
-  roster: TeamMember[],
+  students: StudentProfile[],
   settings: MirrorSettings,
   prevTracks: TrackMemory[]
 ): Promise<{ result: FrameAnalysisResult; nextTracks: TrackMemory[] }> {
@@ -195,7 +192,6 @@ export async function analyzeFrame(
 
   const inferenceMs = Math.max(1, Math.round(performance.now() - start));
 
-  // Sort detections left-to-right for deterministic track ordering
   const sorted = [...detections].sort(
     (a, b) => a.detection.box.x - b.detection.box.x
   );
@@ -215,7 +211,6 @@ export async function analyzeFrame(
     const cx = box.x + box.width / 2;
     const cy = box.y + box.height / 2;
 
-    // Match against previous frame tracks for smooth emotion EMA
     let matchedPrev: TrackMemory | null = null;
     let bestTrackDist = Math.max(box.width, box.height) * 0.85;
     for (const prev of prevTracks) {
@@ -236,16 +231,20 @@ export async function analyzeFrame(
     const alpha = clamp01(settings.emotionSmoothing);
     const smoothedEmotions: EmotionScores = matchedPrev
       ? {
-          happy: alpha * matchedPrev.emotions.happy + (1 - alpha) * rawEmotions.happy,
+          happy:
+            alpha * matchedPrev.emotions.happy + (1 - alpha) * rawEmotions.happy,
           surprised:
             alpha * matchedPrev.emotions.surprised +
             (1 - alpha) * rawEmotions.surprised,
           neutral:
-            alpha * matchedPrev.emotions.neutral + (1 - alpha) * rawEmotions.neutral,
+            alpha * matchedPrev.emotions.neutral +
+            (1 - alpha) * rawEmotions.neutral,
           sad: alpha * matchedPrev.emotions.sad + (1 - alpha) * rawEmotions.sad,
-          angry: alpha * matchedPrev.emotions.angry + (1 - alpha) * rawEmotions.angry,
+          angry:
+            alpha * matchedPrev.emotions.angry + (1 - alpha) * rawEmotions.angry,
           fearful:
-            alpha * matchedPrev.emotions.fearful + (1 - alpha) * rawEmotions.fearful,
+            alpha * matchedPrev.emotions.fearful +
+            (1 - alpha) * rawEmotions.fearful,
           disgusted:
             alpha * matchedPrev.emotions.disgusted +
             (1 - alpha) * rawEmotions.disgusted,
@@ -262,13 +261,13 @@ export async function analyzeFrame(
     const { key: dominantEmotion, score: dominantEmotionScore } =
       findDominantEmotion(smoothedEmotions);
 
-    const { member, bestDistance } = matchDescriptorToRoster(
+    const { student, bestDistance } = matchDescriptorToStudents(
       det.descriptor,
-      roster,
+      students,
       settings.matchThreshold
     );
 
-    const isKnown = member !== null;
+    const isKnown = student !== null;
     const confidence =
       bestDistance !== null
         ? Math.max(0, Math.min(99, Math.round((1 - bestDistance / 1.15) * 100)))
@@ -284,10 +283,11 @@ export async function analyzeFrame(
       box,
       landmarks,
       descriptor: det.descriptor,
-      memberId: member?.id ?? null,
-      label: member ? member.name : 'Unknown visitor',
-      role: member ? member.role : null,
-      greeting: member ? member.greeting : null,
+      studentId: student?.id ?? null,
+      rollNumber: student?.rollNumber ?? null,
+      label: student ? student.name : 'Unknown visitor',
+      gradeSection: student ? student.gradeSection : null,
+      homeroomNote: student ? student.homeroomNote : null,
       isKnown,
       distance: bestDistance,
       confidence,
@@ -340,7 +340,7 @@ export function cropFaceThumbnail(
   const ctx = canvas.getContext('2d');
   if (!ctx) return '';
 
-  ctx.fillStyle = '#0F141E';
+  ctx.fillStyle = '#E8F1FC';
   ctx.fillRect(0, 0, outputSize, outputSize);
 
   ctx.save();
@@ -352,7 +352,7 @@ export function cropFaceThumbnail(
   ctx.restore();
 
   try {
-    return canvas.toDataURL('image/jpeg', 0.82);
+    return canvas.toDataURL('image/jpeg', 0.84);
   } catch {
     return '';
   }
@@ -375,11 +375,10 @@ export async function extractEnrollmentCaptureFromSource(
 
   if (detections.length === 0) {
     throw new Error(
-      'No face detected. Ensure the face is well-lit and facing the camera.'
+      'NO FACE DETECTED. ENSURE THE STUDENT IS WELL-LIT AND FACING THE CAMERA.'
     );
   }
 
-  // Pick the largest / most prominent face if multiple are present
   const primary = detections.reduce((best, curr) => {
     const bestArea = best.detection.box.width * best.detection.box.height;
     const currArea = curr.detection.box.width * curr.detection.box.height;
@@ -417,19 +416,20 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-export async function buildSeededTeamMembers(): Promise<TeamMember[]> {
-  const seedSamples = STUDIO_SAMPLES.filter((s) => s.isTeamSeed);
-  const members: TeamMember[] = [];
+export async function buildSeededStudents(): Promise<StudentProfile[]> {
+  const seedSamples = SCHOOL_SAMPLES.filter((s) => s.isStudentSeed);
+  const students: StudentProfile[] = [];
 
   for (const sample of seedSamples) {
     try {
       const img = await loadImageElement(sample.imageUrl);
       const capture = await extractEnrollmentCaptureFromSource(img, false);
-      members.push({
+      students.push({
         id: sample.id,
+        rollNumber: sample.rollNumber,
         name: sample.name,
-        role: sample.role,
-        greeting: sample.defaultGreeting,
+        gradeSection: sample.gradeSection,
+        homeroomNote: sample.defaultNote,
         avatarDataUrl: capture.thumbnailDataUrl || sample.imageUrl,
         descriptors: [capture.descriptor],
         enrolledAt: Date.now(),
@@ -440,5 +440,5 @@ export async function buildSeededTeamMembers(): Promise<TeamMember[]> {
     }
   }
 
-  return members;
+  return students;
 }

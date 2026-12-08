@@ -26,10 +26,10 @@ export function AvatarImage({
     return (
       <div
         aria-label={name}
-        className={`${sizeClass} shrink-0 rounded-md border flex items-center justify-center font-display text-xs font-semibold select-none ${
+        className={`${sizeClass} shrink-0 rounded-xl border flex items-center justify-center font-display text-xs font-bold tracking-wider uppercase select-none ${
           isUnknown
-            ? 'bg-amber-950/50 border-amber-500/40 text-amber-300'
-            : 'bg-slate-800/90 border-slate-700 text-cyan-300'
+            ? 'bg-amber-100/80 border-amber-400/70 text-amber-900'
+            : 'bg-blue-100/80 border-blue-300/80 text-blue-900'
         }`}
       >
         {isUnknown ? '?' : getInitials(name)}
@@ -43,8 +43,8 @@ export function AvatarImage({
       alt={name}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
-      className={`${sizeClass} shrink-0 rounded-md object-cover border ${
-        isUnknown ? 'border-amber-500/40' : 'border-slate-700/90'
+      className={`${sizeClass} shrink-0 rounded-xl object-cover border ${
+        isUnknown ? 'border-amber-400/80' : 'border-white/90 shadow-xs'
       }`}
     />
   );

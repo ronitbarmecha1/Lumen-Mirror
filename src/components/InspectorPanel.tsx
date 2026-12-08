@@ -1,88 +1,194 @@
-import { UserPlus, Volume2, VolumeX } from 'lucide-react';
-import type { DetectedFace, MirrorSettings } from '../types/mirror';
-import { EMOTION_META, EMOTION_ORDER } from '../lib/greetings';
+import {
+  CheckCircle2,
+  Clock,
+  UserPlus,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  AttendanceRecord,
+  ClassPeriod,
+  DetectedFace,
+  EmotionKey,
+  MirrorSettings,
+} from '../types/mirror';
+import {
+  EMOTION_META,
+  EMOTION_ORDER,
+  formatAcademicDate,
+  formatTimeShort,
+} from '../lib/greetings';
 
 interface InspectorPanelProps {
   faces: DetectedFace[];
   settings: MirrorSettings;
-  rosterCount: number;
+  activePeriod: ClassPeriod;
+  dateKey: string;
+  totalStudents: number;
+  presentCount: number;
+  lateCount: number;
+  absentCount: number;
+  visitorCount: number;
+  periodRecordsByStudent: Map<string, AttendanceRecord>;
+  classMoodSummary: { dominant: EmotionKey; count: number } | null;
   inferenceMs: number | null;
   onUpdateSettings: (patch: Partial<MirrorSettings>) => void;
   onEnrollUnknownFace: (face: DetectedFace) => void;
   onOpenEnrollModal: () => void;
+  onOpenSheet: () => void;
 }
 
 export function InspectorPanel({
   faces,
   settings,
-  rosterCount,
+  activePeriod,
+  dateKey,
+  totalStudents,
+  presentCount,
+  lateCount,
+  absentCount,
+  visitorCount,
+  periodRecordsByStudent,
+  classMoodSummary,
   inferenceMs,
   onUpdateSettings,
   onEnrollUnknownFace,
   onOpenEnrollModal,
+  onOpenSheet,
 }: InspectorPanelProps) {
-  const knownCount = faces.filter((f) => f.isKnown).length;
-  const unknownCount = faces.length - knownCount;
+  const checkedInCount = presentCount + lateCount;
+  const attendancePct =
+    totalStudents > 0 ? Math.round((checkedInCount / totalStudents) * 100) : 0;
 
   return (
     <div className="flex flex-col h-full">
-      {/* Summary Header */}
-      <div className="px-5 py-4 border-b border-slate-800/90 flex items-center justify-between gap-4">
-        <div>
-          <h2 className="text-sm font-semibold text-slate-100">
-            Live Face Inspector
-          </h2>
-          <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-            {faces.length === 0
-              ? `No faces in frame · ${rosterCount} enrolled`
-              : `${faces.length} detected · ${knownCount} team · ${unknownCount} visitor`}
-          </p>
+      {/* Period Summary & KPI Grid */}
+      <div className="px-5 py-4 border-b border-white/75 space-y-3.5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-xs font-bold tracking-[0.12em] uppercase text-[#0F2140] truncate">
+              {activePeriod.code} · {activePeriod.title}
+            </h2>
+            <p className="text-[11px] font-mono tabular-nums tracking-[0.06em] uppercase text-[#415A80] mt-0.5 truncate">
+              {formatAcademicDate(dateKey)} · {activePeriod.room}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              onUpdateSettings({ voiceAnnounce: !settings.voiceAnnounce })
+            }
+            aria-pressed={settings.voiceAnnounce}
+            title={
+              settings.voiceAnnounce
+                ? 'Mute voice roll call'
+                : 'Announce student names aloud'
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold tracking-[0.08em] uppercase rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[34px] ${
+              settings.voiceAnnounce
+                ? 'bg-blue-700 text-white border-blue-700 shadow-xs'
+                : 'glass-control text-[#1E3A63] hover:bg-white/85'
+            }`}
+          >
+            {settings.voiceAnnounce ? (
+              <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span>{settings.voiceAnnounce ? 'VOICE ON' : 'MUTED'}</span>
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            onUpdateSettings({ voiceAnnounce: !settings.voiceAnnounce })
-          }
-          title={
-            settings.voiceAnnounce
-              ? 'Mute voice greetings'
-              : 'Speak greetings on arrival'
-          }
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 min-h-[36px] ${
-            settings.voiceAnnounce
-              ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200'
-              : 'bg-[#0F141E] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-slate-100'
-          }`}
-        >
-          {settings.voiceAnnounce ? (
-            <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-          ) : (
-            <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
-          )}
-          <span>{settings.voiceAnnounce ? 'Voice On' : 'Voice Off'}</span>
-        </button>
+        {/* 4-Metric Frosted Attendance Summary */}
+        <div className="grid grid-cols-4 gap-2">
+          <div className="glass-card rounded-xl px-2.5 py-2.5 text-center">
+            <p className="text-[10px] font-bold tracking-[0.08em] uppercase text-emerald-800">
+              PRESENT
+            </p>
+            <p className="mt-0.5 font-mono text-lg font-bold tabular-nums text-emerald-700">
+              {presentCount}
+            </p>
+          </div>
+          <div className="glass-card rounded-xl px-2.5 py-2.5 text-center">
+            <p className="text-[10px] font-bold tracking-[0.08em] uppercase text-amber-800">
+              LATE
+            </p>
+            <p className="mt-0.5 font-mono text-lg font-bold tabular-nums text-amber-700">
+              {lateCount}
+            </p>
+          </div>
+          <div className="glass-card rounded-xl px-2.5 py-2.5 text-center">
+            <p className="text-[10px] font-bold tracking-[0.08em] uppercase text-rose-800">
+              ABSENT
+            </p>
+            <p className="mt-0.5 font-mono text-lg font-bold tabular-nums text-rose-700">
+              {absentCount}
+            </p>
+          </div>
+          <div className="glass-card rounded-xl px-2.5 py-2.5 text-center">
+            <p className="text-[10px] font-bold tracking-[0.08em] uppercase text-blue-900">
+              RATE
+            </p>
+            <p className="mt-0.5 font-mono text-lg font-bold tabular-nums text-blue-800">
+              {attendancePct}%
+            </p>
+          </div>
+        </div>
+
+        {/* Progress Bar & Mood Pulse */}
+        <div className="space-y-1.5">
+          <div className="h-1.5 w-full rounded-full bg-blue-950/10 overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-emerald-500 to-blue-600 transition-all duration-200"
+              style={{ width: `${attendancePct}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.06em] text-[#415A80]">
+            <span className="truncate">
+              {classMoodSummary
+                ? `CLASS MOOD: ${EMOTION_META[classMoodSummary.dominant].label}`
+                : `${visitorCount} VISITOR ${visitorCount === 1 ? 'ALERT' : 'ALERTS'}`}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenSheet}
+              className="font-bold text-blue-700 hover:text-blue-900 transition-colors whitespace-nowrap shrink-0"
+            >
+              OPEN REGISTER →
+            </button>
+          </div>
+        </div>
       </div>
 
-      {/* Detected Faces List */}
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+      {/* Live Detected Faces Section */}
+      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-[11px] font-bold tracking-[0.12em] uppercase text-[#365077]">
+            LIVE CAMERA SCANNER ({faces.length})
+          </h3>
+          <span className="text-[11px] font-mono tabular-nums uppercase text-[#4D678D]">
+            {settings.attendanceMode === 'late' ? 'LATE BELL ACTIVE' : 'ON-TIME WINDOW'}
+          </span>
+        </div>
+
         {faces.length === 0 ? (
-          <div className="py-10 px-4 border border-dashed border-slate-800 rounded-md text-center space-y-3">
-            <p className="text-sm font-medium text-slate-200">
-              Waiting for a face in view
+          <div className="glass-card rounded-xl py-9 px-5 text-center space-y-3">
+            <p className="text-xs font-bold tracking-[0.1em] uppercase text-[#0F2140]">
+              READY FOR STUDENT CHECK-IN
             </p>
-            <p className="text-xs text-slate-400 leading-relaxed max-w-[28ch] mx-auto">
-              Step in front of the webcam, pick a studio sample portrait, or
-              upload a photo to run real-time recognition and emotion analysis.
+            <p className="text-xs text-[#415A80] leading-relaxed max-w-[30ch] mx-auto">
+              Students step in front of the webcam to be marked present
+              automatically, or test using Class Samples.
             </p>
             <div className="pt-1">
               <button
                 type="button"
                 onClick={onOpenEnrollModal}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-100 bg-[#141B29] hover:bg-slate-800 border border-slate-700 rounded-md transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[11px] font-bold tracking-[0.09em] uppercase text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
               >
-                <UserPlus className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
-                <span>Enroll a team member</span>
+                <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>ENROLL NEW STUDENT</span>
               </button>
             </div>
           </div>
@@ -99,71 +205,96 @@ export function InspectorPanel({
               100,
               Math.round((settings.matchThreshold / 1.0) * 100)
             );
+            const record =
+              face.isKnown && face.studentId
+                ? periodRecordsByStudent.get(face.studentId) ?? null
+                : null;
 
             return (
               <div
                 key={face.trackId}
-                className="p-4 rounded-md bg-[#0F141E] border border-slate-800 space-y-3.5"
+                className="glass-card rounded-xl p-4 space-y-3.5"
               >
-                {/* Identity Row */}
+                {/* Identity & Check-in Stamp */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3
-                        className={`text-base font-semibold truncate ${
-                          face.isKnown ? 'text-slate-50' : 'text-amber-300'
-                        }`}
-                      >
-                        {face.label}
-                      </h3>
-                    </div>
-                    <p className="text-xs text-slate-400 mt-0.5 truncate">
+                    <h4
+                      className={`text-sm font-bold tracking-[0.08em] uppercase truncate ${
+                        face.isKnown ? 'text-[#0F2140]' : 'text-amber-800'
+                      }`}
+                    >
+                      {face.label.toUpperCase()}
+                    </h4>
+                    <p className="text-[11px] tracking-[0.05em] uppercase text-[#415A80] mt-0.5 truncate">
                       {face.isKnown
-                        ? `${face.role || 'Team Member'} · Match ${face.confidence}%`
-                        : `Unrecognized face #${idx + 1} · Exceeds threshold`}
+                        ? `${face.rollNumber ? `ROLL #${face.rollNumber}` : 'STUDENT'} · ${
+                            face.gradeSection || 'ENROLLED'
+                          }`
+                        : `UNREGISTERED SUBJECT #${idx + 1} · NOT IN DIRECTORY`}
                     </p>
                   </div>
 
-                  <span
-                    className={`text-xs font-mono tabular-nums shrink-0 ${
-                      face.isKnown ? 'text-cyan-300' : 'text-amber-300'
-                    }`}
-                  >
-                    {face.isKnown ? 'Team' : 'Visitor'}
-                  </span>
+                  <div className="text-right shrink-0">
+                    {face.isKnown ? (
+                      record?.status === 'present' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-[0.08em] uppercase text-emerald-700">
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>PRESENT</span>
+                        </span>
+                      ) : record?.status === 'late' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-[0.08em] uppercase text-amber-700">
+                          <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>LATE</span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-bold tracking-[0.08em] uppercase text-blue-700">
+                          VERIFYING
+                        </span>
+                      )
+                    ) : (
+                      <span className="text-[11px] font-bold tracking-[0.08em] uppercase text-amber-700">
+                        VISITOR
+                      </span>
+                    )}
+                    {record?.checkedInAt && (
+                      <p className="text-[10px] font-mono tabular-nums text-[#4D678D] mt-0.5">
+                        {formatTimeShort(record.checkedInAt)}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* Embedding Distance Gauge */}
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Embedding L2 distance</span>
-                    <span className="font-mono tabular-nums text-slate-200">
+                  <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.05em]">
+                    <span className="text-[#415A80]">FACE MATCH L2</span>
+                    <span className="font-mono tabular-nums font-semibold text-[#0F2140]">
                       {face.distance !== null
                         ? `${face.distance.toFixed(3)} / ${settings.matchThreshold.toFixed(2)}`
-                        : 'No roster'}
+                        : 'NO ROSTER'}
                     </span>
                   </div>
-                  <div className="relative h-1.5 bg-slate-800 rounded-sm overflow-hidden">
+                  <div className="relative h-1.5 bg-blue-950/12 rounded-full overflow-hidden">
                     <div
                       className={`h-full transition-all duration-150 ${
-                        face.isKnown ? 'bg-cyan-400' : 'bg-amber-400'
+                        face.isKnown ? 'bg-emerald-600' : 'bg-amber-500'
                       }`}
                       style={{ width: `${distRatio}%` }}
                     />
                     <div
                       title={`Match threshold (${settings.matchThreshold.toFixed(2)})`}
-                      className="absolute top-0 bottom-0 w-0.5 bg-slate-200"
+                      className="absolute top-0 bottom-0 w-0.5 bg-[#0F2140]"
                       style={{ left: `${thresholdPct}%` }}
                     />
                   </div>
                 </div>
 
-                {/* Top 3 Emotions Breakdown */}
-                <div className="space-y-2 pt-1 border-t border-slate-800/80">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Detected emotions</span>
+                {/* Top 3 Student Emotions */}
+                <div className="space-y-2 pt-2 border-t border-blue-950/10">
+                  <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.05em]">
+                    <span className="text-[#415A80]">STUDENT MOOD</span>
                     <span
-                      className={`font-mono tabular-nums font-medium ${
+                      className={`font-mono tabular-nums font-bold ${
                         EMOTION_META[face.dominantEmotion].textClass
                       }`}
                     >
@@ -178,18 +309,18 @@ export function InspectorPanel({
                       return (
                         <div
                           key={key}
-                          className="grid grid-cols-[72px_1fr_38px] items-center gap-2 text-xs"
+                          className="grid grid-cols-[78px_1fr_36px] items-center gap-2 text-[11px]"
                         >
-                          <span className="text-slate-300 truncate">
+                          <span className="font-semibold tracking-[0.04em] uppercase text-[#1E3A63] truncate">
                             {meta.label}
                           </span>
-                          <div className="h-1.5 bg-slate-800/90 rounded-sm overflow-hidden">
+                          <div className="h-1.5 bg-blue-950/10 rounded-full overflow-hidden">
                             <div
                               className={`h-full transition-all duration-150 ${meta.barClass}`}
-                              style={{ width: `${Math.max(2, pct)}%` }}
+                              style={{ width: `${Math.max(3, pct)}%` }}
                             />
                           </div>
-                          <span className="font-mono tabular-nums text-right text-slate-400">
+                          <span className="font-mono tabular-nums text-right text-[#415A80]">
                             {pct}%
                           </span>
                         </div>
@@ -200,14 +331,14 @@ export function InspectorPanel({
 
                 {/* Direct 1-click Enrollment for Unknown Visitors */}
                 {!face.isKnown && (
-                  <div className="pt-2 border-t border-slate-800/80">
+                  <div className="pt-2 border-t border-blue-950/10">
                     <button
                       type="button"
                       onClick={() => onEnrollUnknownFace(face)}
-                      className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-amber-950 bg-amber-400 hover:bg-amber-300 rounded-md transition-colors min-h-[38px]"
+                      className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-[11px] font-bold tracking-[0.09em] uppercase text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition-colors min-h-[38px]"
                     >
                       <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Enroll this visitor to team</span>
+                      <span>ENROLL AS STUDENT</span>
                     </button>
                   </div>
                 )}
@@ -217,10 +348,10 @@ export function InspectorPanel({
         )}
       </div>
 
-      {/* Quiet Runtime Footnote (real inference time only) */}
-      <div className="px-5 py-3 border-t border-slate-800/90 flex items-center justify-between text-xs text-slate-400 font-mono tabular-nums">
-        <span>On-device inference</span>
-        <span>{inferenceMs !== null ? `${inferenceMs} ms / frame` : 'Standby'}</span>
+      {/* Quiet Inference Footer */}
+      <div className="px-5 py-3 border-t border-white/75 flex items-center justify-between text-[11px] tracking-[0.06em] uppercase text-[#415A80] font-mono tabular-nums">
+        <span>LOCAL ON-DEVICE SCAN</span>
+        <span>{inferenceMs !== null ? `${inferenceMs} MS` : 'STANDBY'}</span>
       </div>
     </div>
   );
